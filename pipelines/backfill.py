@@ -136,7 +136,20 @@ def find_gaps(symbol: str, start: str | None = None, end: str | None = None,
         recs = _store.current("bars", where={"symbol": sym})
         _dates = {r["date"] for r in recs}
     if not _dates:
-        return []
+        # A symbol with NO bars at all is one full-history gap, not "no
+        # gaps" — returning [] here made zero-row covered names
+        # unseedable forever (DE/GILD zero rows, Investments #2303,
+        # 2026-10-31). The gap runs from the store floor (or the caller's
+        # start) to yesterday, same end-capping as the normal path.
+        g_start = start or "2020-10-20"
+        g_end = end or _dt.date.today().isoformat()
+        _today = _dt.date.today().isoformat()
+        if g_end >= _today:
+            g_end = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+        if g_end < g_start:
+            return []
+        g_days = len(expected_trading_days(g_start, g_end))
+        return [{"start": g_start, "end": g_end, "days": g_days}] if g_days else []
     start = start or min(_dates)
     end = end or _dt.date.today().isoformat()
     # Never expect today (session may be open) — cap at yesterday.
@@ -225,21 +238,54 @@ def all_symbols() -> list[str]:
     return sorted(s for s in syms if s)
 
 
+CONSOLE_DB = "/home/hatch/workspace/ts-spaces/mica-console/app.db"
+
+
+# The tape set (added 2026-10-20, Data & Ops, for the Technical seat): the
+# cross-asset tape ETFs Technical works — gold, oil, the index ETFs, long
+# Treasuries, the dollar, high yield. None sits in console coverage, so this
+# maintenance scope unions them in explicitly; history seeded 2026-10-20
+# back to the store epoch. This function is the bars pipelines' maintenance
+# scope ONLY — console coverage semantics (counts, the coverage guard) read
+# the console table directly and never come through here.
+_TAPE_SET = frozenset({"GLD", "USO", "SPY", "QQQ", "IWM", "TLT", "UUP", "HYG"})
+
+# Tracked-instrument register additions (2026-10-20, Technical's ask via
+# the Delta #106 register): indices, futures legs, and ETH that seats
+# cite but that are not covered equities. Bars are seeded in the store
+# under these symbols (Yahoo-sourced series — see quotes.YAHOO_SYMBOL);
+# the union puts them in the maintainer's daily scope.
+_TRACKED_SET = frozenset({"DIA", "SPX", "VIX", "BZ=F", "WTI", "GC=F",
+                          "DXY", "ETH"})
+
+
 def coverage_universe() -> set[str]:
-    """The 580-name coverage universe from the Lab DB.
+    """The coverage universe from the mica-console DB.
+
+    The Valuation Lab DB this used to read was DELETED 2026-10-12 — reading
+    it crashed every no-args pipeline run (sqlite3 cannot open a DB inside a
+    nonexistent directory). The console's `coverage_universe` table is the
+    universe of record now. If the console DB is ever unavailable, fall back
+    to the bars store's own established symbol set rather than crashing.
 
     Backfill scope is the universe — test/proof symbols that leaked into the
     bars table during development are out of scope (and reported, not fixed,
     here).
     """
     import sqlite3 as _sq
-    con = _sq.connect(
-        "/home/hatch/workspace/ts-spaces/valuation-dashboard/app.db")
     try:
-        rows = con.execute("SELECT symbol FROM coverage_universe").fetchall()
-    finally:
-        con.close()
-    return {r[0] for r in rows}
+        con = _sq.connect(f"file:{CONSOLE_DB}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT symbol FROM coverage_universe").fetchall()
+        finally:
+            con.close()
+        syms = {r[0] for r in rows if r[0]}
+        if syms:
+            return syms | set(_TAPE_SET) | set(_TRACKED_SET)
+    except Exception:
+        pass
+    return set(all_symbols())
 
 
 def backfill_all(resume: bool = True, symbols: list[str] | None = None) -> dict:
@@ -249,6 +295,13 @@ def backfill_all(resume: bool = True, symbols: list[str] | None = None) -> dict:
     is in-memory. Only symbols with gaps hit the network.
     """
     state = _load_state() if resume else {"completed": {}}
+    # Completion marks are per-DAY: a symbol swept clean yesterday says
+    # nothing about today's gaps. Without this reset the state file made
+    # every symbol "done" forever after its first sweep, so the daily
+    # cycle's gap check silently never ran again.
+    today = _dt.date.today().isoformat()
+    if resume and state.get("state_date") != today:
+        state = {"completed": {}, "state_date": today}
     done = state["completed"]
 
     # One scan: dates per symbol.
@@ -276,6 +329,13 @@ def backfill_all(resume: bool = True, symbols: list[str] | None = None) -> dict:
         universe = coverage_universe()
         out_of_scope = sorted(s for s in syms if s not in universe)
         syms = [s for s in syms if s in universe]
+        # Zero-row covered names are IN scope: the sweep set above is
+        # derived from the store's own symbols, so a covered name with
+        # no bars yet never appeared in it and could never be seeded
+        # (DE/GILD, Investments #2303, 2026-10-31). Union them in;
+        # find_gaps now reports their full-history gap.
+        syms = sorted(set(syms) | {s for s in universe
+                                   if s not in dates_by_symbol})
         if out_of_scope:
             print(f"{len(out_of_scope)} symbols out of universe scope, skipped: "
                   f"{', '.join(out_of_scope[:10])}"

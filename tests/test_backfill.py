@@ -62,6 +62,17 @@ def test_find_gaps_detects_hole():
     assert gaps[0]["days"] == 1
 
 
+def test_find_gaps_zero_row_is_full_history_gap():
+    # A covered symbol with no bars at all must report one full-range
+    # gap, not [] — [] made zero-row names unseedable (DE/GILD,
+    # Investments #2303, 2026-10-31).
+    gaps = bf.find_gaps("NEVERSEEDED", start="2026-10-05", end="2026-10-09")
+    assert len(gaps) == 1, gaps
+    assert gaps[0]["start"] == "2026-10-05"
+    assert gaps[0]["end"] == "2026-10-09"
+    assert gaps[0]["days"] == 5
+
+
 def test_backfill_fills_hole(monkeypatch):
     def fake_fetch(symbol, start=None, end=None):
         assert symbol == "HOLE"

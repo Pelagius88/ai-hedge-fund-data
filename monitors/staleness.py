@@ -37,7 +37,6 @@ FEEDS = {
     "uw-flow": {"table": "unusual_whales_flow", "source_match": None,
                 "recent_months": 2},
     "news": {"table": "news", "source_match": None, "recent_months": 1},
-    "filings": {"table": "filings", "source_match": None, "recent_months": 2},
 }
 
 # Per-source freshness contracts (hours). 13F is quarterly by nature.
@@ -46,8 +45,13 @@ CONTRACTS = {
     "13f": 24 * 100,
     "uw-flow": 24,
     "news": 1,
-    "filings": 24,
 }
+
+# 2026-10-13: filings contract retired — ingester never built; the firm's
+# canonical filings pipeline is the underwriting SEC sweep. Re-add this
+# contract only when a real quant filings consumer ships, fed by a bridge
+# from that sweep. (Filings table, stub, and data intentionally left in
+# place; only active monitoring was removed.)
 
 _WARN_FRACTION = 0.75
 
